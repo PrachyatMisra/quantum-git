@@ -8,6 +8,8 @@ export function useHandMergeGesture(enabled, onPinch) {
   const cameraRef = useRef(null)
   const handsRef = useRef(null)
   const lastPinchTsRef = useRef(0)
+  const lastStrengthUiTsRef = useRef(0)
+  const strengthRef = useRef(0)
 
   const cleanup = useCallback(() => {
     if (cameraRef.current?.stop) {
@@ -33,7 +35,12 @@ export function useHandMergeGesture(enabled, onPinch) {
 
   const handleLandmarks = useCallback((landmarks) => {
     if (!landmarks || landmarks.length < 9) {
-      setStrength(0)
+      const now = Date.now()
+      if (strengthRef.current !== 0 && now - lastStrengthUiTsRef.current > 60) {
+        strengthRef.current = 0
+        lastStrengthUiTsRef.current = now
+        setStrength(0)
+      }
       return
     }
 
@@ -46,9 +53,13 @@ export function useHandMergeGesture(enabled, onPinch) {
 
     const threshold = 0.07
     const pinchStrength = Math.max(0, Math.min(1, (threshold - pinchDistance) / threshold))
-    setStrength(pinchStrength)
-
     const now = Date.now()
+    if (Math.abs(pinchStrength - strengthRef.current) > 0.04 || now - lastStrengthUiTsRef.current > 75) {
+      strengthRef.current = pinchStrength
+      lastStrengthUiTsRef.current = now
+      setStrength(pinchStrength)
+    }
+
     if (pinchStrength > 0.85 && onPinch && now - lastPinchTsRef.current > 420) {
       lastPinchTsRef.current = now
       onPinch(pinchStrength)
@@ -77,14 +88,12 @@ export function useHandMergeGesture(enabled, onPinch) {
 
         const video = document.createElement('video')
         video.style.position = 'fixed'
-        video.style.right = '16px'
-        video.style.bottom = '16px'
-        video.style.width = '180px'
-        video.style.height = '120px'
-        video.style.opacity = '0.4'
-        video.style.border = '1px solid rgba(255,255,255,0.2)'
-        video.style.borderRadius = '10px'
-        video.style.zIndex = '20'
+        video.style.width = '1px'
+        video.style.height = '1px'
+        video.style.opacity = '0'
+        video.style.pointerEvents = 'none'
+        video.style.left = '-10000px'
+        video.style.bottom = '-10000px'
         video.muted = true
         video.playsInline = true
         document.body.appendChild(video)
@@ -96,8 +105,8 @@ export function useHandMergeGesture(enabled, onPinch) {
 
         hands.setOptions({
           maxNumHands: 1,
-          modelComplexity: 1,
-          minDetectionConfidence: 0.7,
+          modelComplexity: 0,
+          minDetectionConfidence: 0.6,
           minTrackingConfidence: 0.6,
         })
 
@@ -113,8 +122,8 @@ export function useHandMergeGesture(enabled, onPinch) {
             if (!handsRef.current) return
             await handsRef.current.send({ image: video })
           },
-          width: 640,
-          height: 480,
+          width: 320,
+          height: 240,
         })
 
         cameraRef.current = camera

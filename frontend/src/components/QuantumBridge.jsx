@@ -1,6 +1,6 @@
 import React, { useMemo, useRef } from 'react'
 import { useFrame } from '@react-three/fiber'
-import * as THREE from 'three'
+import { AdditiveBlending, CatmullRomCurve3, Color, DoubleSide, Object3D, TubeGeometry, Vector3 } from 'three'
 
 /* ──────────────────────────────────────────────────────────────
    QuantumBridge — Glowing energy tendril between entangled atoms
@@ -10,30 +10,35 @@ import * as THREE from 'three'
    handles the glow. Includes animated sparkle particles.
    ────────────────────────────────────────────────────────────── */
 
-const _sparkObj = new THREE.Object3D()
+const _sparkObj = new Object3D()
 
 export default function QuantumBridge({ start, end, strength = 0.5, active }) {
-    const tubeRef = useRef(null)
+    const coreRef = useRef(null)
+    const haloRef = useRef(null)
+    const filamentRefA = useRef(null)
+    const filamentRefB = useRef(null)
+    const beaconRefA = useRef(null)
+    const beaconRefB = useRef(null)
     const sparksRef = useRef(null)
-    const trailRef = useRef(null)
 
     // build curve and geometry
     const { curve, tubeGeo, sparkCount } = useMemo(() => {
-        const s = new THREE.Vector3(start[0], start[1], start[2])
-        const e = new THREE.Vector3(end[0], end[1], end[2])
+        const s = new Vector3(start[0], start[1], start[2])
+        const e = new Vector3(end[0], end[1], end[2])
         const mid = s.clone().add(e).multiplyScalar(0.5)
         const dist = s.distanceTo(e)
+        const arcHeight = 0.3 + dist * 0.18
 
-        const c = new THREE.CatmullRomCurve3([
+        const c = new CatmullRomCurve3([
             s,
-            new THREE.Vector3(mid.x - dist * 0.15, mid.y + 0.5 * strength, 0),
-            new THREE.Vector3(mid.x + dist * 0.15, mid.y - 0.5 * strength, 0),
+            new Vector3(mid.x - dist * 0.18, mid.y + arcHeight, 0),
+            new Vector3(mid.x + dist * 0.18, mid.y - arcHeight * 0.7, 0),
             e,
         ])
 
-        const tGeo = new THREE.TubeGeometry(c, 64, 0.06 + strength * 0.12, 12, false)
-        return { curve: c, tubeGeo: tGeo, sparkCount: 30 }
-    }, [start[0], start[1], start[2], end[0], end[1], end[2], strength])
+        const tGeo = new TubeGeometry(c, 64, 0.12, 12, false)
+        return { curve: c, tubeGeo: tGeo, sparkCount: 42 }
+    }, [start[0], start[1], start[2], end[0], end[1], end[2]])
 
     // sparkle trail along the curve
     useEffect_sparkInit(sparksRef, sparkCount)
@@ -41,24 +46,41 @@ export default function QuantumBridge({ start, end, strength = 0.5, active }) {
     useFrame((state) => {
         const t = state.clock.elapsedTime
 
-        // animate tube opacity via material
-        if (tubeRef.current) {
-            tubeRef.current.material.opacity = 0.3 + Math.sin(t * 2) * 0.15 + strength * 0.4
+        if (coreRef.current) {
+            coreRef.current.material.opacity = 0.3 + Math.sin(t * 2.4) * 0.1 + strength * 0.38
+            coreRef.current.material.color.setRGB(0.35 + strength * 0.15, 1.0, 0.68 + strength * 0.25)
         }
 
-        // animate trail (second tube with shifting dash)
-        if (trailRef.current) {
-            trailRef.current.material.dashOffset = -t * 0.5
+        if (haloRef.current) {
+            haloRef.current.material.opacity = 0.13 + Math.sin(t * 1.1) * 0.06 + strength * 0.2
+        }
+
+        if (filamentRefA.current && filamentRefB.current) {
+            const wobble = Math.sin(t * 1.4) * 0.06 + strength * 0.08
+            filamentRefA.current.rotation.z = wobble
+            filamentRefB.current.rotation.z = -wobble
+            filamentRefA.current.material.opacity = 0.2 + strength * 0.28
+            filamentRefB.current.material.opacity = 0.2 + strength * 0.28
+        }
+
+        if (beaconRefA.current && beaconRefB.current) {
+            const pulse = 0.22 + Math.sin(t * 3.4) * 0.08 + strength * 0.22
+            beaconRefA.current.material.opacity = pulse
+            beaconRefB.current.material.opacity = pulse
+            const s = 0.26 + strength * 0.34
+            beaconRefA.current.scale.setScalar(s)
+            beaconRefB.current.scale.setScalar(s)
         }
 
         // animate sparkles along curve
         if (sparksRef.current) {
             for (let i = 0; i < sparkCount; i++) {
-                const param = ((i / sparkCount) + t * 0.1) % 1.0
+                const speed = 0.11 + strength * 0.17
+                const param = ((i / sparkCount) + t * speed) % 1.0
                 const pt = curve.getPointAt(param)
-                const jitter = Math.sin(t * 3 + i * 7) * 0.08
-                _sparkObj.position.set(pt.x + jitter, pt.y + jitter * 0.5, pt.z)
-                const s = 0.025 + Math.sin(t * 5 + i * 3) * 0.015
+                const jitter = Math.sin(t * 3.2 + i * 6.3) * (0.06 + strength * 0.05)
+                _sparkObj.position.set(pt.x + jitter, pt.y + jitter * 0.6, pt.z)
+                const s = 0.018 + Math.sin(t * 6.4 + i * 2.7) * 0.012 + strength * 0.018
                 _sparkObj.scale.setScalar(s)
                 _sparkObj.updateMatrix()
                 sparksRef.current.setMatrixAt(i, _sparkObj.matrix)
@@ -69,26 +91,69 @@ export default function QuantumBridge({ start, end, strength = 0.5, active }) {
 
     if (!active) return null
 
-    const bridgeColor = new THREE.Color(0.5, 1.0, 0.75)
+    const bridgeColor = new Color(0.5, 1.0, 0.75)
 
     return (
         <group>
-            {/* Main tube */}
-            <mesh ref={tubeRef} geometry={tubeGeo}>
+            <mesh ref={haloRef} geometry={tubeGeo}>
                 <meshBasicMaterial
                     color={bridgeColor}
                     transparent
-                    opacity={0.5}
+                    opacity={0.2}
                     toneMapped={false}
-                    side={THREE.DoubleSide}
+                    side={DoubleSide}
+                    blending={AdditiveBlending}
+                    depthWrite={false}
                 />
+            </mesh>
+
+            <mesh ref={coreRef} geometry={tubeGeo}>
+                <meshBasicMaterial
+                    color={new Color(0.58, 1.0, 0.85)}
+                    transparent
+                    opacity={0.6}
+                    toneMapped={false}
+                    side={DoubleSide}
+                />
+            </mesh>
+
+            <mesh ref={filamentRefA} geometry={tubeGeo}>
+                <meshBasicMaterial
+                    color={new Color(0.44, 0.86, 1.0)}
+                    transparent
+                    opacity={0.22}
+                    toneMapped={false}
+                    side={DoubleSide}
+                    depthWrite={false}
+                />
+            </mesh>
+
+            <mesh ref={filamentRefB} geometry={tubeGeo}>
+                <meshBasicMaterial
+                    color={new Color(0.75, 0.66, 1.0)}
+                    transparent
+                    opacity={0.22}
+                    toneMapped={false}
+                    side={DoubleSide}
+                    depthWrite={false}
+                />
+            </mesh>
+
+            <mesh ref={beaconRefA} position={start}>
+                <sphereGeometry args={[0.2, 14, 14]} />
+                <meshBasicMaterial color={new Color(0.76, 1.0, 0.9)} transparent opacity={0.3} toneMapped={false} />
+            </mesh>
+
+            <mesh ref={beaconRefB} position={end}>
+                <sphereGeometry args={[0.2, 14, 14]} />
+                <meshBasicMaterial color={new Color(0.76, 1.0, 0.9)} transparent opacity={0.3} toneMapped={false} />
             </mesh>
 
             {/* Sparkle particles along curve */}
             <instancedMesh ref={sparksRef} args={[null, null, sparkCount]}>
                 <sphereGeometry args={[1, 6, 6]} />
                 <meshBasicMaterial
-                    color={new THREE.Color(0.8, 1.0, 0.9)}
+                    color={new Color(0.8, 1.0, 0.9)}
                     toneMapped={false}
                     transparent
                     opacity={0.9}

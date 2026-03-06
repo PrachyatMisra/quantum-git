@@ -16,6 +16,10 @@ import random
 import hashlib
 import ast
 import re
+import urllib.request
+import json as jlib
+from urllib.parse import urlencode
+from datetime import datetime, timezone
 
 from flask import Flask, request, jsonify
 from flask_socketio import SocketIO, emit, join_room
@@ -324,6 +328,14 @@ socketio = SocketIO(app, cors_allowed_origins="*", async_mode='threading')
 
 state = QuantumState()
 _last_broadcast: dict = {}  # window_id → last broadcast timestamp
+_choreo_state: dict = {
+    'enabled': False,
+    'phase': 0.0,
+    'leader_window_id': None,
+    'mode': 'entangled_orbit',
+    'cycle_ms': 24000,
+    'updated_at': time.time(),
+}
 
 # ── Socket.IO events ─────────────────────────────────────────
 
@@ -349,6 +361,7 @@ def handle_register_window(data):
     join_room(wid)
     print(f"🪟  Window registered: {wid}")
     emit('window_registered', {'window_id': wid})
+    emit('choreography_state', _choreo_state)
     socketio.emit('state_update', state.payload())
 
 
@@ -425,6 +438,38 @@ def handle_request_particle_forces(data):
     emit('particle_forces', {'forces': forces})
 
 
+@socketio.on('choreography_tick')
+def handle_choreography_tick(data):
+    """Broadcast synchronized camera choreography timeline to all windows."""
+    data = data or {}
+    enabled = bool(data.get('enabled', False))
+    phase = float(data.get('phase', 0.0))
+    phase = max(0.0, min(1.0, phase))
+
+    _choreo_state['enabled'] = enabled
+    _choreo_state['phase'] = phase
+    _choreo_state['leader_window_id'] = data.get('window_id')
+    _choreo_state['mode'] = data.get('mode', 'entangled_orbit')
+    _choreo_state['cycle_ms'] = int(data.get('cycle_ms', 24000))
+    _choreo_state['updated_at'] = time.time()
+
+    socketio.emit('choreography_state', _choreo_state)
+
+
+@socketio.on('set_choreography_mode')
+def handle_set_choreography_mode(data):
+    """Allow any window to enable/disable choreography globally."""
+    data = data or {}
+    _choreo_state['enabled'] = bool(data.get('enabled', False))
+    _choreo_state['mode'] = data.get('mode', _choreo_state['mode'])
+    _choreo_state['updated_at'] = time.time()
+    if not _choreo_state['enabled']:
+        _choreo_state['phase'] = 0.0
+        _choreo_state['leader_window_id'] = None
+
+    socketio.emit('choreography_state', _choreo_state)
+
+
 @socketio.on('hand_gesture')
 def handle_hand_gesture(data):
     data = data or {}
@@ -459,20 +504,106 @@ def health():
 
 @app.route('/api/github/<username>')
 def github_portfolio(username):
-    """Fetch public repos for <username> and return a force-graph JSON."""
-    import urllib.request, json as jlib  # noqa: E401
-    url = f'https://api.github.com/users/{username}/repos?per_page=100&sort=pushed'
+    """Fetch repositories and build an advanced graph for similarity + data-flow."""
+    username = (username or '').strip()
+    if not username:
+        return jsonify({'error': 'Username is required'}), 400
+
+    max_repos = int(request.args.get('max_repos', 60))
+    max_repos = max(5, min(100, max_repos))
+    include_private = request.args.get('include_private', '0') in ('1', 'true', 'yes', 'on')
+
+    auth_header = request.headers.get('Authorization', '').strip()
+    header_token = None
+    if auth_header.lower().startswith('bearer '):
+        header_token = auth_header.split(' ', 1)[1].strip()
+    elif auth_header.lower().startswith('token '):
+        header_token = auth_header.split(' ', 1)[1].strip()
+
+    token = header_token or os.environ.get('GITHUB_TOKEN')
+
     headers = {'Accept': 'application/vnd.github.v3+json', 'User-Agent': 'QuantumGit/1.0'}
-    token = os.environ.get('GITHUB_TOKEN')
     if token:
         headers['Authorization'] = f'token {token}'
 
-    req = urllib.request.Request(url, headers=headers)
+    def gh_json(url: str, timeout: int = 12):
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read().decode()
+            return jlib.loads(body)
+
+    def gh_list_all(base_url: str, params: dict):
+        items = []
+        page = 1
+        while True:
+            q = dict(params)
+            q['page'] = page
+            url = f"{base_url}?{urlencode(q)}"
+            data = gh_json(url)
+            if not isinstance(data, list) or not data:
+                break
+            items.extend(data)
+            if len(data) < int(params.get('per_page', 100)):
+                break
+            if len(items) >= max_repos * 2:
+                break
+            page += 1
+        return items
+
+    def to_epoch(iso_str: str) -> float:
+        if not iso_str:
+            return 0.0
+        try:
+            dt = datetime.fromisoformat(iso_str.replace('Z', '+00:00'))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except Exception:
+            return 0.0
+
+    def tokenize(text: str):
+        if not text:
+            return set()
+        return {w for w in re.findall(r'[a-zA-Z0-9]+', text.lower()) if len(w) > 2}
+
+    def jaccard(a: set, b: set):
+        if not a and not b:
+            return 0.0
+        inter = len(a.intersection(b))
+        union = len(a.union(b))
+        return inter / max(1, union)
+
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            repos = jlib.loads(resp.read().decode())
+        requested = username.lower()
+        auth_user_login = None
+
+        if include_private and token:
+            auth_user = gh_json('https://api.github.com/user')
+            auth_user_login = (auth_user or {}).get('login', '')
+
+            repos = gh_list_all(
+                'https://api.github.com/user/repos',
+                {'per_page': 100, 'sort': 'updated', 'type': 'all'},
+            )
+
+            if requested not in ('me', 'self', '@me'):
+                repos = [r for r in repos if (r.get('owner') or {}).get('login', '').lower() == requested]
+            else:
+                repos = [r for r in repos if (r.get('owner') or {}).get('login', '').lower() == (auth_user_login or '').lower()]
+        else:
+            repos = gh_list_all(
+                f'https://api.github.com/users/{username}/repos',
+                {'per_page': 100, 'sort': 'pushed', 'type': 'public'},
+            )
+
+        repos = repos[:max_repos]
     except Exception as e:
         return jsonify({'error': str(e)}), 502
+
+    if not isinstance(repos, list):
+        return jsonify({'error': 'Invalid GitHub response'}), 502
+    if len(repos) == 0:
+        return jsonify({'error': 'No repositories found'}), 404
 
     # Build nodes
     lang_colors = {
@@ -481,33 +612,184 @@ def github_portfolio(username):
         'Swift': '#F05138', 'Ruby': '#701516', 'C#': '#178600',
     }
     nodes = []
-    for i, r in enumerate(repos[:60]):
+    for i, r in enumerate(repos):
         lang = r.get('language') or 'Unknown'
         color = lang_colors.get(lang, '#8aa4ff')
         stars = r.get('stargazers_count', 0)
-        size = max(4, min(30, r.get('size', 1) / 100 + stars * 2))
-        angle = (i / max(1, len(repos[:60]))) * math.pi * 2
-        radius = 3 + (i % 5) * 1.5
+        forks = r.get('forks_count', 0)
+        watchers = r.get('watchers_count', 0)
+        open_issues = r.get('open_issues_count', 0)
+        topics = r.get('topics', []) or []
+        description = r.get('description') or ''
+        visibility = 'private' if r.get('private') else 'public'
+        pushed_at = r.get('pushed_at') or ''
+        popularity = stars * 2 + forks + watchers * 0.5
+        size = max(4, min(32, 4 + math.log1p(max(1, popularity)) * 2.8))
+        angle = (i / max(1, len(repos))) * math.pi * 2
+        radius = 3 + (i % 6) * 1.35
+        z = (random.random() - 0.5) * 6.0 + (stars / max(1, popularity + 1)) * 1.8
         nodes.append({
-            'id': r['name'], 'label': r['name'], 'fullName': r.get('full_name', r['name']),
-            'language': lang, 'stars': stars, 'color': color,
+            'id': r.get('full_name', r.get('name', f'repo-{i}')),
+            'label': r.get('name', f'repo-{i}'),
+            'fullName': r.get('full_name', r.get('name', f'repo-{i}')),
+            'url': r.get('html_url', ''),
+            'language': lang,
+            'stars': stars,
+            'forks': forks,
+            'watchers': watchers,
+            'openIssues': open_issues,
+            'topics': topics,
+            'description': description,
+            'visibility': visibility,
+            'updatedAt': pushed_at,
+            'updatedEpoch': to_epoch(pushed_at),
+            'color': color,
             'size': size,
-            'x': math.cos(angle) * radius, 'y': math.sin(angle) * radius,
-            'z': (random.random() - 0.5) * 3,
+            'x': round(math.cos(angle) * radius, 4),
+            'y': round(math.sin(angle) * radius, 4),
+            'z': round(z, 4),
         })
 
-    # Build links (same-language repos are connected)
+    # Build links with mixed similarity and temporal flow scoring.
     links = []
-    node_ids = {n['id'] for n in nodes}
+    meta_tokens = {}
+    for node in nodes:
+        text = f"{node.get('label', '')} {node.get('description', '')} {' '.join(node.get('topics', []))}"
+        meta_tokens[node['id']] = tokenize(text)
+
     for i, n1 in enumerate(nodes):
         for n2 in nodes[i + 1:]:
-            if n1['language'] == n2['language'] and n1['language'] != 'Unknown':
+            topics_a = set(n1.get('topics') or [])
+            topics_b = set(n2.get('topics') or [])
+            topic_score = jaccard(topics_a, topics_b)
+            lang_score = 1.0 if n1['language'] == n2['language'] and n1['language'] != 'Unknown' else 0.0
+            text_score = jaccard(meta_tokens.get(n1['id'], set()), meta_tokens.get(n2['id'], set()))
+            t1 = n1.get('updatedEpoch', 0.0)
+            t2 = n2.get('updatedEpoch', 0.0)
+            days = abs(t1 - t2) / 86400.0
+            recency_score = math.exp(-days / 120.0)
+
+            sim_weight = (
+                topic_score * 0.45 +
+                lang_score * 0.25 +
+                text_score * 0.18 +
+                recency_score * 0.12
+            )
+
+            if sim_weight >= 0.36:
                 links.append({
                     'source': n1['id'], 'target': n2['id'],
-                    'weight': 0.3, 'color': n1['color'],
+                    'weight': round(sim_weight, 4),
+                    'flow': 'similarity',
+                    'directed': False,
+                    'color': '#6ff2c7' if sim_weight >= 0.62 else '#4ea5ff',
                 })
 
-    return jsonify({'nodes': nodes, 'links': links})
+    # Add directional temporal flow links per language cluster.
+    by_lang = {}
+    for node in nodes:
+        by_lang.setdefault(node.get('language', 'Unknown'), []).append(node)
+
+    for lang, group in by_lang.items():
+        if len(group) < 2:
+            continue
+        group = sorted(group, key=lambda n: n.get('updatedEpoch', 0.0))
+        for idx in range(len(group) - 1):
+            src = group[idx]
+            dst = group[idx + 1]
+            span_days = abs(dst.get('updatedEpoch', 0.0) - src.get('updatedEpoch', 0.0)) / 86400.0
+            flow_weight = max(0.28, min(0.9, 0.62 * math.exp(-span_days / 220.0) + 0.16))
+            links.append({
+                'source': src['id'],
+                'target': dst['id'],
+                'weight': round(flow_weight, 4),
+                'flow': 'temporal',
+                'directed': True,
+                'color': '#ff8d66' if lang != 'Unknown' else '#ffb36e',
+            })
+
+    # Keep strongest links only to avoid clutter.
+    links = sorted(links, key=lambda l: l.get('weight', 0), reverse=True)
+    links = links[: max(24, min(220, len(nodes) * 7))]
+
+    # Force-like layout refinement for better cluster readability.
+    node_index = {n['id']: idx for idx, n in enumerate(nodes)}
+    vel = [[0.0, 0.0, 0.0] for _ in nodes]
+    for _ in range(90):
+        # repulsion
+        for i in range(len(nodes)):
+            for j in range(i + 1, len(nodes)):
+                dx = nodes[j]['x'] - nodes[i]['x']
+                dy = nodes[j]['y'] - nodes[i]['y']
+                dz = nodes[j]['z'] - nodes[i]['z']
+                dist2 = dx * dx + dy * dy + dz * dz + 0.04
+                force = 0.035 / dist2
+                vel[i][0] -= dx * force
+                vel[i][1] -= dy * force
+                vel[i][2] -= dz * force
+                vel[j][0] += dx * force
+                vel[j][1] += dy * force
+                vel[j][2] += dz * force
+
+        # attraction by links
+        for link in links:
+            ia = node_index.get(link['source'])
+            ib = node_index.get(link['target'])
+            if ia is None or ib is None:
+                continue
+            dx = nodes[ib]['x'] - nodes[ia]['x']
+            dy = nodes[ib]['y'] - nodes[ia]['y']
+            dz = nodes[ib]['z'] - nodes[ia]['z']
+            dist = max(0.001, math.sqrt(dx * dx + dy * dy + dz * dz))
+            desired = 2.4 - min(1.3, link.get('weight', 0.3))
+            pull = (dist - desired) * 0.016
+            vel[ia][0] += dx / dist * pull
+            vel[ia][1] += dy / dist * pull
+            vel[ia][2] += dz / dist * pull
+            vel[ib][0] -= dx / dist * pull
+            vel[ib][1] -= dy / dist * pull
+            vel[ib][2] -= dz / dist * pull
+
+        # damping + integrate
+        for i, node in enumerate(nodes):
+            vel[i][0] *= 0.85
+            vel[i][1] *= 0.85
+            vel[i][2] *= 0.85
+            node['x'] += vel[i][0]
+            node['y'] += vel[i][1]
+            node['z'] += vel[i][2]
+
+    for node in nodes:
+        node['x'] = round(float(node['x']), 4)
+        node['y'] = round(float(node['y']), 4)
+        node['z'] = round(float(node['z']), 4)
+
+    total_stars = int(sum(n.get('stars', 0) for n in nodes))
+    top_repo = max(nodes, key=lambda n: n.get('stars', 0), default=None)
+    avg_weight = round(sum(l.get('weight', 0.0) for l in links) / max(1, len(links)), 4)
+    similarity_edges = sum(1 for l in links if l.get('flow') == 'similarity')
+    temporal_edges = sum(1 for l in links if l.get('flow') == 'temporal')
+
+    payload = {
+        'metadata': {
+            'username': username,
+            'repoCount': len(nodes),
+            'edgeCount': len(links),
+            'generatedAt': int(time.time()),
+            'source': 'live_github_api',
+            'totalStars': total_stars,
+            'topRepo': top_repo.get('fullName') if top_repo else None,
+            'privateIncluded': bool(include_private and token),
+            'authUser': auth_user_login if 'auth_user_login' in locals() else None,
+            'avgLinkWeight': avg_weight,
+            'similarityEdges': similarity_edges,
+            'temporalEdges': temporal_edges,
+        },
+        'nodes': nodes,
+        'links': links,
+    }
+
+    return jsonify(payload)
 
 
 # ═══════════════════════════════════════════════════════════════
