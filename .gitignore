@@ -5,3 +5,10 @@ __pycache__/
 .DS_Store
 dist/
 build/
+
+node_modules/
+frontend/node_modules/
+.env
+.venv/
+__pycache__/
+dist/
